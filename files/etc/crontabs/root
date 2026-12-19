@@ -1,0 +1,3 @@
+*/5 * * * * /usr/local/sbin/sms-retry
+* * * * * /usr/local/sbin/sms-watchdog
+15 4 * * * /sbin/reboot

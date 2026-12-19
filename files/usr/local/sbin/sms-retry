@@ -1,0 +1,14 @@
+#!/bin/sh
+RETRY_DIR="/tmp/sms-retry"
+LOCK="/tmp/sms-retry.lock"
+[ -d "$RETRY_DIR" ] || exit 0
+mkdir "$LOCK" 2>/dev/null || exit 0
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+count=0
+for f in "$RETRY_DIR"/*; do
+    [ -f "$f" ] || continue
+    /usr/local/sbin/sms2ntfy RECEIVED "$f" >/dev/null 2>&1
+    count=$((count + 1))
+    [ "$count" -ge 20 ] && break
+done
+exit 0

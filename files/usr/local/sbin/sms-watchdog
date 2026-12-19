@@ -1,0 +1,149 @@
+#!/bin/sh
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+LINK=/dev/ttySMS
+LOG=/tmp/spool/sms/smsd.log
+PIDFILE=/var/run/smsd.pid
+STATE_LINE=/tmp/sms-watchdog.last_success
+STATE_TIME=/tmp/sms-watchdog.last_success_time
+STATE_LAST_ACTION=/tmp/sms-watchdog.last_action
+STATE_FAILS=/tmp/sms-watchdog.fails
+GRACE=180
+COOLDOWN=120
+MAX_FAILS=3
+VID=19d2
+PID=0016
+
+log() { logger -t sms-watchdog "$*"; }
+
+is_smsd_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+find_usbdev() {
+    for d in /sys/bus/usb/devices/*; do
+        [ -f "$d/idVendor" ] && [ -f "$d/idProduct" ] || continue
+        if [ "$(cat "$d/idVendor")" = "$VID" ] && [ "$(cat "$d/idProduct")" = "$PID" ]; then
+            echo "${d##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+check_stale_fd() {
+    [ -L "$LINK" ] && [ -c "$LINK" ] || return 1
+    desired=$(readlink -f "$LINK" 2>/dev/null)
+    [ -n "$desired" ] || return 1
+    for p in $(pgrep -f '^/usr/bin/smsd' 2>/dev/null); do
+        for f in /proc/$p/fd/*; do
+            t=$(readlink "$f" 2>/dev/null) || continue
+            case "$t" in
+                /dev/ttyUSB*)
+                    if [ "$t" != "$desired" ]; then
+                        log "smsd pid $p holds stale $t while $LINK -> $desired; restarting smstools3"
+                        /etc/init.d/smstools3 restart >/dev/null 2>&1
+                        sleep 3
+                        return 0
+                    fi
+                    ;;
+            esac
+        done
+    done
+    return 1
+}
+
+now=$(date +%s 2>/dev/null || echo 0)
+
+last_success=$(tail -n 400 "$LOG" 2>/dev/null | grep -aE 'No SMS received|SMS received|Signal Strength Indicator' | tail -n 1)
+if [ ! -f "$STATE_TIME" ]; then
+    echo "$now" > "$STATE_TIME"
+    [ -n "$last_success" ] && printf '%s' "$last_success" > "$STATE_LINE"
+    exit 0
+fi
+
+if [ -n "$last_success" ]; then
+    prev=""
+    [ -f "$STATE_LINE" ] && prev=$(cat "$STATE_LINE" 2>/dev/null)
+    if [ "$last_success" != "$prev" ]; then
+        printf '%s' "$last_success" > "$STATE_LINE"
+        echo "$now" > "$STATE_TIME"
+    fi
+fi
+
+if check_stale_fd; then
+    exit 0
+fi
+
+smsd_up=1
+is_smsd_running || smsd_up=0
+link_ok=0
+[ -L "$LINK" ] && [ -c "$LINK" ] && link_ok=1
+success_time=$(cat "$STATE_TIME" 2>/dev/null || echo "$now")
+age=$((now - success_time))
+
+if [ "$smsd_up" = 1 ] && [ "$link_ok" = 1 ] && [ "$age" -le "$GRACE" ]; then
+    rm -f "$STATE_FAILS"
+    exit 0
+fi
+
+if [ "$smsd_up" = 0 ] && [ "$link_ok" = 1 ]; then
+    log "smsd is not running; starting smstools3"
+    /etc/init.d/smstools3 start >/dev/null 2>&1
+    sleep 3
+    if is_smsd_running; then
+        exit 0
+    fi
+fi
+
+if [ -f "$STATE_LAST_ACTION" ]; then
+    last_action=$(cat "$STATE_LAST_ACTION" 2>/dev/null || echo 0)
+    if [ $((now - last_action)) -lt "$COOLDOWN" ]; then
+        exit 0
+    fi
+fi
+
+fails=0
+[ -f "$STATE_FAILS" ] && fails=$(cat "$STATE_FAILS" 2>/dev/null)
+if [ "$fails" -ge "$MAX_FAILS" ] 2>/dev/null; then
+    log "modem still unhealthy after $fails recovery attempts; rebooting router"
+    reboot
+    exit 0
+fi
+
+reason=""
+[ "$link_ok" = 1 ] || reason="$LINK missing or broken"
+[ "$smsd_up" = 1 ] || reason="${reason:+$reason; }smsd not running"
+[ "$age" -le "$GRACE" ] || reason="${reason:+$reason; }no successful modem poll for ${age}s"
+
+fails=$((fails + 1))
+echo "$fails" > "$STATE_FAILS"
+echo "$now" > "$STATE_LAST_ACTION"
+usbdev=$(find_usbdev)
+log "recovery needed ($reason); resetting modem (attempt $fails, usbdev=${usbdev:-none})"
+
+/etc/init.d/smstools3 stop >/dev/null 2>&1
+if [ -n "$usbdev" ]; then
+    echo "$usbdev" > /sys/bus/usb/drivers/usb/unbind 2>/dev/null
+    sleep 2
+    echo "$usbdev" > /sys/bus/usb/drivers/usb/bind 2>/dev/null
+    sleep 3
+fi
+if [ ! -c "$LINK" ]; then
+    for t in /sys/class/tty/ttyUSB*; do
+        [ -e "$t/device" ] || continue
+        p=$(readlink -f "$t/device" 2>/dev/null)
+        case "$p" in
+            *":1.2/"*)
+                ln -sfn "/dev/${t##*/}" "$LINK"
+                break
+                ;;
+        esac
+    done
+fi
+/etc/init.d/smstools3 start >/dev/null 2>&1
+sleep 5
+log "modem reset attempt $fails completed"
+exit 0

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Maintain a stable /dev/ttySMS symlink for ZTE MF833V AT interface (19d2:0016, interface 1.2).
+[ "$ACTION" = add ] || [ "$ACTION" = remove ] || exit 0
+case "$DEVICENAME" in ttyUSB*) ;; *) exit 0 ;; esac
+
+LINK=/dev/ttySMS
+
+if [ "$ACTION" = add ]; then
+    devpath=$(readlink -f "/sys/class/tty/$DEVICENAME/device" 2>/dev/null)
+    [ -n "$devpath" ] || exit 0
+    case "$devpath" in *":1.2/"*) ;; *) exit 0 ;; esac
+
+    usbdev="$devpath"
+    while [ "$usbdev" != "/" ] && [ ! -f "$usbdev/idVendor" ]; do
+        usbdev=$(dirname "$usbdev")
+    done
+    [ -f "$usbdev/idVendor" ] || exit 0
+    [ "$(cat "$usbdev/idVendor")" = "19d2" ] || exit 0
+    [ "$(cat "$usbdev/idProduct")" = "0016" ] || exit 0
+    [ -c "/dev/$DEVICENAME" ] || exit 0
+
+    old=$(readlink "$LINK" 2>/dev/null)
+    ln -sfn "/dev/$DEVICENAME" "$LINK"
+
+    if [ "$old" != "/dev/$DEVICENAME" ] && [ -f /var/run/smsd.pid ] && kill -0 "$(cat /var/run/smsd.pid 2>/dev/null)" 2>/dev/null; then
+        ( sleep 1; /etc/init.d/smstools3 restart >/dev/null 2>&1 ) &
+        logger -t sms-hotplug "AT port is /dev/$DEVICENAME; restarting smstools3"
+    else
+        logger -t sms-hotplug "AT port is /dev/$DEVICENAME ($LINK)"
+    fi
+else
+    if [ "$(readlink "$LINK" 2>/dev/null)" = "/dev/$DEVICENAME" ]; then
+        rm -f "$LINK"
+        logger -t sms-hotplug "AT port /dev/$DEVICENAME removed; removing $LINK"
+    fi
+fi
+exit 0

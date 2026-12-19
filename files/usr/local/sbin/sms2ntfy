@@ -1,0 +1,67 @@
+#!/bin/sh
+
+PATH_ICONV="/usr/bin/iconv"
+PATH_CURL="/usr/bin/curl"
+# Replace with the real topic/token before deployment.
+NTFY_TOPIC="your-ntfy-topic"
+NTFY_URL="https://ntfy.sh/${NTFY_TOPIC}"
+NTFY_TOKEN="your-ntfy-token"
+RETRY_DIR="/tmp/sms-retry"
+
+[ "$1" = "RECEIVED" ] || exit 0
+FILE="$2"
+[ -n "$FILE" ] && [ -f "$FILE" ] || exit 0
+
+send_file() {
+    file="$1"
+    FROM=$(grep -a "From:" "$file" | awk -F ': ' '{printf $2}')
+    SENT=$(grep -a "Sent:" "$file" | awk -F ': ' '{printf $2}')
+    RECEIVED=$(grep -a "Received:" "$file" | awk -F ': ' '{printf $2}')
+    MODEM=$(grep -a "Modem:" "$file" | awk -F ': ' '{printf $2}')
+    ALPHABET=$(grep -a "Alphabet:" "$file" | awk -F ': ' '{printf $2}')
+
+    if [ "$ALPHABET" = "UCS2" ]; then
+        CONTENT=$(sed -e '1,/^$/ d' < "$file" | "$PATH_ICONV" -c -f UCS-2BE -t UTF-8)
+    else
+        CONTENT=$(sed -e '1,/^$/ d' < "$file")
+    fi
+
+    TG_TEXT=$(cat <<INNER_EOF
+From: ${FROM}
+Sent: ${SENT}
+Received: ${RECEIVED}
+Modem: ${MODEM}
+Alphabet: ${ALPHABET}
+
+${CONTENT}
+INNER_EOF
+)
+
+    "$PATH_CURL" --silent --fail --connect-timeout 5 --max-time 10 --retry 7 --retry-delay 5 --retry-max-time 40 --retry-connrefused --ipv4 \
+        -H "Title: SMS от ${FROM}" -H "Priority: high" -H "Tags: incoming_envelope" \
+        -H "Authorization: Bearer ${NTFY_TOKEN}" -d "${TG_TEXT}" "${NTFY_URL}" > /dev/null
+}
+
+if send_file "$FILE"; then
+    case "$FILE" in
+        "$RETRY_DIR"/*) ;;
+        *) rm -f "$FILE" ;;
+    esac
+    exit 0
+fi
+
+case "$FILE" in
+    "$RETRY_DIR"/*)
+        exit 0
+        ;;
+esac
+
+mkdir -p "$RETRY_DIR"
+base=$(basename "$FILE")
+if mv "$FILE" "$RETRY_DIR/$base" 2>/dev/null; then
+    logger -t sms2ntfy "ntfy failed, queued $base"
+else
+    cp "$FILE" "$RETRY_DIR/$base" 2>/dev/null && rm -f "$FILE"
+    logger -t sms2ntfy "ntfy failed, copied $base to retry queue"
+fi
+exit 0
